@@ -425,28 +425,159 @@ const speedStep = (v) => SPEED_STEPS.findIndex((b) => (isNum(v) ? v : 0) < b.max
 const COLOR_LIVE = '#2a78d6';
 
 /* ============================ Bản đồ ============================ */
-const map = L.map('map', { zoomControl: false }).setView([16.05, 106.6], 6);
+const map = L.map('map', {
+  zoomControl: false,
+  // 3 tuỳ chọn VietMap khuyên dùng để lớp bản đồ VietMap GL khớp với Leaflet
+  minZoom: 1,
+  maxBounds: [[180, -Infinity], [-180, Infinity]],
+  maxBoundsViscosity: 1,
+}).setView([16.05, 106.6], 6);
 L.control.zoom({ position: 'bottomright', zoomInTitle: 'Phóng to', zoomOutTitle: 'Thu nhỏ' }).addTo(map);
-/* Bản đồ nền: OpenStreetMap. Nếu mạng chặn OSM thì tự chuyển sang bản đồ đường phố của Esri. */
+L.control.scale({ imperial: false, position: 'bottomleft' }).addTo(map);
+
+/* Danh sách bản đồ nền (chọn ở nút góc trên bên phải) */
+const layersCtl = L.control.layers({}, null, { position: 'topright' }).addTo(map);
+const bases = new Map(); // tên -> lớp bản đồ
+function addBase(name, layer) {
+  if (bases.has(name)) return;
+  bases.set(name, layer);
+  layersCtl.addBaseLayer(layer, name);
+}
+let switchingBase = false;
+function showBase(name) {
+  const want = bases.get(name) || bases.values().next().value;
+  switchingBase = true;               // đổi bằng code -> không ghi nhớ như người dùng tự chọn
+  for (const l of bases.values()) if (l !== want && map.hasLayer(l)) map.removeLayer(l);
+  if (want && !map.hasLayer(want)) want.addTo(map);
+  switchingBase = false;
+}
+// Nhớ bản đồ người dùng tự chọn (riêng cho lúc có / không có key VietMap)
+const BASE_PREF = String(CFG.vietmapKey || '').trim() ? 'base-vietmap' : 'base';
+map.on('baselayerchange', (e) => { if (!switchingBase) store.set(BASE_PREF, e.name); });
+
+/* Dự phòng: OpenStreetMap (mạng chặn OSM thì tự chuyển sang Esri) và ảnh vệ tinh Esri */
 const tilesOsm = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
   maxZoom: 19, className: 'tile-street', attribution: '&copy; OpenStreetMap',
 });
 const tilesEsri = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}', {
   maxZoom: 19, className: 'tile-street', attribution: 'Bản đồ &copy; Esri',
 });
-const baseMap = L.layerGroup([tilesOsm]);
+const osmMap = L.layerGroup([tilesOsm]);
 let osmOk = false, osmErrors = 0;
 tilesOsm.on('tileload', () => { osmOk = true; });
 tilesOsm.on('tileerror', () => {
-  if (!osmOk && ++osmErrors === 4) { baseMap.removeLayer(tilesOsm); baseMap.addLayer(tilesEsri); }
+  if (!osmOk && ++osmErrors === 4) { osmMap.removeLayer(tilesOsm); osmMap.addLayer(tilesEsri); }
 });
-const baseSat = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+const esriSat = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
   maxZoom: 19, attribution: 'Ảnh vệ tinh &copy; Esri',
 });
-(store.get('base', 'map') === 'sat' ? baseSat : baseMap).addTo(map);
-L.control.layers({ 'Bản đồ': baseMap, 'Vệ tinh': baseSat }, null, { position: 'topright' }).addTo(map);
-map.on('baselayerchange', (e) => store.set('base', e.layer === baseSat ? 'sat' : 'map'));
-L.control.scale({ imperial: false, position: 'bottomleft' }).addTo(map);
+function useFallbackMaps() {
+  addBase('OpenStreetMap', osmMap);
+  addBase('Vệ tinh Esri', esriSat);
+}
+
+/* ---- Bản đồ VietMap (cần vietmapKey trong config.js) ---- */
+const VM_KEY = String(CFG.vietmapKey || '').trim();
+const VM_LIB = {
+  css: 'https://unpkg.com/@vietmap/vietmap-gl-js@6.0.1/dist/vietmap-gl.css',
+  js: 'https://unpkg.com/@vietmap/vietmap-gl-js@6.0.1/dist/vietmap-gl.js',
+  leaflet: 'https://unpkg.com/@vietmap/vietmap-gl-leaflet@0.1.0/leaflet-vietmap-gl.js',
+};
+const darkMq = window.matchMedia('(prefers-color-scheme: dark)');
+// Kiểu bản đồ VietMap: tm = đường phố, dm = nền tối, lm = nền sáng, hm = vệ tinh có tên đường
+const vmStyleUrl = (code) => `https://maps.vietmap.vn/maps/styles/${code}/style.json?apikey=${enc(VM_KEY)}`;
+let vmFailed = false;
+
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const s = Object.assign(document.createElement('script'), { src, onload: resolve, onerror: reject });
+    document.head.appendChild(s);
+  });
+}
+function vietmapFailed(msg) {
+  if (vmFailed) return;
+  vmFailed = true;
+  useFallbackMaps();
+  showBase('OpenStreetMap');
+  toast(`<b>Không dùng được bản đồ VietMap</b><span>${esc(msg)} Đang dùng OpenStreetMap.</span>`, 'error', 15000);
+}
+const VM_KEY_HINT = 'Kiểm tra vietmapKey trong config.js và danh sách tên miền được phép của key.';
+/*
+ * Key sai / tên miền chưa được phép: VietMap trả lỗi 401 (không kèm CORS) nên các ô bản đồ
+ * lỗi hết mà thư viện không báo. Cứ 4 giây đếm ô bản đồ: không ô nào tải được mà đã có
+ * ô lỗi (2 lần liên tiếp), hoặc sau 20 giây vẫn chưa có ô nào -> chuyển sang bản đồ dự phòng.
+ */
+function watchVietmapTiles(gl, layer) {
+  let bad = 0, tries = 0;
+  const check = () => {
+    // dừng nếu: đã chuyển dự phòng, người dùng đã đổi sang bản đồ khác, hoặc đã kiểm tra đủ lâu
+    if (vmFailed || !map.hasLayer(layer) || layer.getVietmapMap() !== gl || !gl.style || ++tries > 15) return;
+    let loaded = 0, errored = 0, total = 0;
+    for (const cache of Object.values(gl.style.sourceCaches || {})) {
+      for (const t of Object.values(cache._tiles || {})) {
+        total++;
+        if (t.state === 'loaded') loaded++;
+        else if (t.state === 'errored') errored++;
+      }
+    }
+    if (loaded > 0) return;                                   // bản đồ hiển thị bình thường
+    // lỗi 2 lần liên tiếp, hoặc đã 20 giây mà chưa ô nào tải được
+    if ((errored > 0 && ++bad >= 2) || tries >= 5) {
+      const styleLoaded = Object.keys(gl.style.sourceCaches || {}).length > 0;
+      vietmapFailed(styleLoaded
+        ? `VietMap không trả về ô bản đồ nào. ${VM_KEY_HINT}`
+        : 'Không kết nối được máy chủ VietMap (mạng chặn hoặc máy chủ không phản hồi).');
+      return;
+    }
+    setTimeout(check, 4000);
+  };
+  setTimeout(check, 4000);
+}
+async function setupVietmap() {
+  try {
+    document.head.appendChild(Object.assign(document.createElement('link'), { rel: 'stylesheet', href: VM_LIB.css }));
+    if (!window.vietmapgl) await loadScript(VM_LIB.js);
+    if (!L.vietmapGL) await loadScript(VM_LIB.leaflet);
+  } catch {
+    vietmapFailed('Không tải được thư viện VietMap (kiểm tra mạng).');
+    return;
+  }
+  const make = (code) => {
+    const layer = L.vietmapGL({
+      style: vmStyleUrl(code),
+      attributionControl: { customAttribution: '&copy; <a href="https://vietmap.vn" target="_blank" rel="noopener">VIETMAP</a>' },
+    });
+    layer.on('add', () => {
+      const gl = layer.getVietmapMap();
+      if (!gl) return;
+      gl.on('error', (e) => {
+        const status = e && e.error && e.error.status;
+        if ([401, 403, 423].includes(status)) vietmapFailed(`VietMap từ chối API key (mã ${status}). ${VM_KEY_HINT}`);
+      });
+      watchVietmapTiles(gl, layer);    // không chờ sự kiện 'load': nó không chạy khi mọi ô bản đồ đều lỗi
+    });
+    return layer;
+  };
+  const vmStreet = make(darkMq.matches ? 'dm' : 'tm');
+  addBase('VietMap', vmStreet);
+  addBase('VietMap vệ tinh', make('hm'));
+  useFallbackMaps();
+  // Đổi chế độ sáng/tối của máy -> đổi kiểu bản đồ đường phố theo
+  darkMq.addEventListener('change', () => {
+    const url = vmStyleUrl(darkMq.matches ? 'dm' : 'tm');
+    vmStreet.options.style = url;
+    const gl = vmStreet.getVietmapMap();
+    if (gl) gl.setStyle(url);
+  });
+  if (!vmFailed) showBase(store.get(BASE_PREF, 'VietMap'));
+}
+
+if (VM_KEY) {
+  setupVietmap();
+} else {
+  useFallbackMaps();
+  showBase(store.get(BASE_PREF, 'OpenStreetMap'));
+}
 map.on('dragstart', () => { if (S.follow) setFollow(false); });
 
 /* Nút "Về vị trí thiết bị": bật lại chế độ bám theo */
